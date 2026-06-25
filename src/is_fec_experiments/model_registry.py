@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import isqrt
+
 MODEL_SPECS = {
     "regnet_x_400mf": ("regnet_x_400mf", "RegNet_X_400MF_Weights", "trunk_output"),
     "regnet_y_400mf": ("regnet_y_400mf", "RegNet_Y_400MF_Weights", "trunk_output"),
@@ -22,6 +24,15 @@ MODEL_SPECS = {
     "resnet50": ("resnet50", "ResNet50_Weights", "layer4"),
     "resnet101": ("resnet101", "ResNet101_Weights", "layer4"),
     "resnet152": ("resnet152", "ResNet152_Weights", "layer4"),
+    "efficientnet_b0": ("efficientnet_b0", "EfficientNet_B0_Weights", "features"),
+    "efficientnet_b1": ("efficientnet_b1", "EfficientNet_B1_Weights", "features"),
+    "efficientnet_b2": ("efficientnet_b2", "EfficientNet_B2_Weights", "features"),
+    "convnext_tiny": ("convnext_tiny", "ConvNeXt_Tiny_Weights", "features"),
+    "convnext_small": ("convnext_small", "ConvNeXt_Small_Weights", "features"),
+    "convnext_base": ("convnext_base", "ConvNeXt_Base_Weights", "features"),
+    "vit_b_16": ("vit_b_16", "ViT_B_16_Weights", "encoder"),
+    "vit_b_32": ("vit_b_32", "ViT_B_32_Weights", "encoder"),
+    "vit_l_16": ("vit_l_16", "ViT_L_16_Weights", "encoder"),
 }
 
 
@@ -55,8 +66,39 @@ def feature_module_name(name: str) -> str:
     return MODEL_SPECS[name][2]
 
 
+def final_linear_module_name(name: str) -> str:
+    if name not in MODEL_SPECS:
+        choices = ", ".join(available_models())
+        raise ValueError(f"Unknown model '{name}'. Choices: {choices}")
+    if name.startswith(("regnet_", "resnet")):
+        return "fc"
+    if name.startswith("efficientnet_"):
+        return "classifier.1"
+    if name.startswith("convnext_"):
+        return "classifier.2"
+    if name.startswith("vit_"):
+        return "heads.head"
+    raise ValueError(f"No final linear module registered for model '{name}'")
+
+
 def get_feature_module(model, name: str):
-    return getattr(model, feature_module_name(name))
+    return model.get_submodule(feature_module_name(name))
+
+
+def adapt_feature_output(name: str, output):
+    """Convert model-specific hook outputs to a common channel-first feature tensor."""
+    if not name.startswith("vit_") or output.ndim != 3:
+        return output
+
+    patch_tokens = output[:, 1:, :]
+    grid_size = isqrt(patch_tokens.shape[1])
+    if grid_size * grid_size != patch_tokens.shape[1]:
+        raise ValueError(
+            f"Cannot reshape ViT patch tokens to square grid: {tuple(output.shape)}"
+        )
+    return patch_tokens.transpose(1, 2).reshape(
+        output.shape[0], output.shape[2], grid_size, grid_size
+    )
 
 
 def available_regnet_models() -> tuple[str, ...]:

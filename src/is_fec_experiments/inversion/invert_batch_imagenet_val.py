@@ -19,12 +19,14 @@ from torchvision import transforms, utils
 from torchvision.datasets import ImageNet
 
 from is_fec_experiments.model_registry import (
+    adapt_feature_output,
     available_models,
-    get_feature_module,
+    feature_module_name,
+    final_linear_module_name,
     load_model,
 )
 
-from math import sqrt, pi, erf, inf, isfinite
+from math import ceil, sqrt, pi, erf, inf, isfinite, log
 
 
 def replace_relu_with_softplus(module: nn.Module, beta: float = 1.0, threshold: float = 20.0):
@@ -234,13 +236,60 @@ def tv_loss(x: torch.Tensor) -> torch.Tensor:
     )
 
 
+LOG2 = log(2.0)
+
+
 def sym_kl_div(x, y) -> torch.Tensor:
-    """Symmetric KL divergence per sample, shape (B,)."""
+    """Symmetric KL divergence per sample in bits, shape (B,)."""
+    reduce_dims = tuple(range(1, x.ndim))
+    x = normalize_feature_logits(x)
+    y = normalize_feature_logits(y)
     x = F.log_softmax(x, dim=1)
     y = F.log_softmax(y, dim=1)
-    kl1 = F.kl_div(x, y, log_target=True, reduction='none').sum(dim=[1, 2, 3])
-    kl2 = F.kl_div(y, x, log_target=True, reduction='none').sum(dim=[1, 2, 3])
-    return 0.5 * (kl1 + kl2)
+    kl1 = F.kl_div(x, y, log_target=True, reduction='none').sum(dim=reduce_dims)
+    kl2 = F.kl_div(y, x, log_target=True, reduction='none').sum(dim=reduce_dims)
+    return 0.5 * (kl1 + kl2) / LOG2
+
+
+def sym_kl_logits(logits, target_logits) -> torch.Tensor:
+    """Symmetric KL divergence between class logits per sample in bits."""
+    x = F.log_softmax(logits, dim=1)
+    y = F.log_softmax(target_logits, dim=1)
+    kl1 = F.kl_div(x, y, log_target=True, reduction='none').sum(dim=1)
+    kl2 = F.kl_div(y, x, log_target=True, reduction='none').sum(dim=1)
+    return 0.5 * (kl1 + kl2) / LOG2
+
+
+def weighted_logit_kl_loss(
+    logits,
+    target_logits,
+    weight: float,
+    batch_norm_p: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return weighted loss, reduced unweighted KL, and per-sample unweighted KL."""
+    logit_kl_ps = sym_kl_logits(logits, target_logits)
+    logit_kl = reduce_batch_lp(logit_kl_ps, batch_norm_p)
+    return weight * logit_kl, logit_kl, logit_kl_ps
+
+
+def weighted_feature_kl_loss(
+    feat,
+    target_feat,
+    weight: float,
+    batch_norm_p: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return weighted feature KL loss, reduced unweighted KL, and per-sample KL."""
+    kl_ps = sym_kl_div(feat, target_feat)
+    kl = reduce_batch_lp(kl_ps, batch_norm_p)
+    return weight * kl, kl, kl_ps
+
+
+def normalize_feature_logits(feat: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Per-sample z-score before treating features as logits for channel softmax."""
+    dims = tuple(range(1, feat.ndim))
+    mean = feat.mean(dim=dims, keepdim=True)
+    std = feat.std(dim=dims, keepdim=True, unbiased=False).clamp_min(eps)
+    return (feat - mean) / std
 
 
 def gray_edge_per_sample(rgb: torch.Tensor) -> torch.Tensor:
@@ -286,9 +335,7 @@ def compute_all_losses(
 ):
     """Compute per-sample losses, then L_p reduce over batch (batch-size independent)."""
     kl_ps = sym_kl_div(feat, target_feat)
-    feat_mean = feat.mean(dim=[1, 2, 3])
-    target_mean = target_feat.mean(dim=[1, 2, 3])
-    mse_ps = (feat_mean - target_mean).pow(2)
+    bias_mse = (feat.mean() - target_feat.mean()).pow(2)
     mean_ps, std_ps = input_norm_moments_per_sample(x)
 
     tv_ps = tv_loss(x)
@@ -297,7 +344,7 @@ def compute_all_losses(
     edge_ps = gray_edge_per_sample(x)
 
     loss_kl = reduce_batch_lp(kl_ps, batch_norm_p)
-    loss_mse = l2_weight * reduce_batch_lp(mse_ps, batch_norm_p)
+    loss_mse = l2_weight * bias_mse
     loss_mean = mean_weight * reduce_batch_lp(mean_ps, batch_norm_p)
     loss_std = std_weight * reduce_batch_lp(std_ps, batch_norm_p)
     loss_tv = tv_weight * reduce_batch_lp(tv_ps, batch_norm_p)
@@ -359,9 +406,11 @@ def denormalize_and_process(x, mean, std):
     #x_denorm = normalize_contrast_saturation(x_denorm)
     return x_denorm
 
-def forward_and_get_feat(model, x, activation):
+def forward_and_get_feat(model, x, activation, return_logits=False):
     """Run model forward pass and extract features"""
-    _ = model(x)
+    logits = model(x)
+    if return_logits:
+        return activation['feat'], logits
     return activation['feat']
 
 def save_reconstructed_images(x, mean, std, output_path, nrow=None):
@@ -524,9 +573,46 @@ def filter_and_sort_by_confidence(dataset, indices, model, device, batch_size, m
     
     return sorted_indices
 
+
+def is_all_classes_request(class_ids):
+    return len(class_ids) == 1 and class_ids[0] == -1
+
+
+def selected_class_ids_for_sampling(targets, class_ids):
+    if is_all_classes_request(class_ids):
+        return sorted({int(target) for target in targets})
+    return sorted({int(class_id) for class_id in class_ids})
+
+
+def max_samples_per_class(max_count, class_count):
+    return int(ceil(max_count / class_count))
+
+
+def class_counts_for_indices(indices, targets):
+    counts = {}
+    for idx in indices:
+        class_label = int(targets[idx])
+        counts[class_label] = counts.get(class_label, 0) + 1
+    return counts
+
+
+def print_class_count_summary(label, counts, requested_class_ids):
+    if not counts:
+        print(f"{label}: 0 images")
+        return
+    values = list(counts.values())
+    print(
+        f"{label}: {sum(values)} images across {len(counts)}/{len(requested_class_ids)} classes "
+        f"(min {min(values)}, max {max(values)})"
+    )
+    if len(requested_class_ids) <= 20:
+        for cid in requested_class_ids:
+            print(f"  Class {cid}: {counts.get(cid, 0)} images")
+
+
 def balance_classes(indices, targets, class_ids, max_count=None):
     """
-    Balance indices across multiple classes by interleaving.
+    Balance indices across classes by interleaving confidence-sorted class buckets.
     
     Args:
         indices: List of dataset indices
@@ -537,30 +623,37 @@ def balance_classes(indices, targets, class_ids, max_count=None):
     Returns:
         Balanced list of indices interleaved across classes
     """
-    if len(class_ids) <= 1 or (len(class_ids) == 1 and class_ids[0] == -1):
-        # No balancing needed for single class or all classes
-        result = indices[:max_count] if max_count else indices
-        return result
-    
-    # Group indices by class
-    indices_by_class = {cid: [] for cid in class_ids}
-    for idx in indices:
-        class_label = targets[idx]
-        if class_label in indices_by_class:
-            indices_by_class[class_label].append(idx)
-    
-    # Interleave indices to balance classes
+    indices = list(indices)
+    selected_class_ids = selected_class_ids_for_sampling(targets, class_ids)
+    if max_count is None:
+        return indices
+    if max_count <= 0 or not selected_class_ids:
+        return []
+
+    cap = max_samples_per_class(max_count, len(selected_class_ids))
+    selected_class_set = set(selected_class_ids)
+    indices_by_class = {}
+    first_rank_by_class = {}
+    for rank, idx in enumerate(indices):
+        class_label = int(targets[idx])
+        if class_label not in selected_class_set:
+            continue
+        bucket = indices_by_class.setdefault(class_label, [])
+        if len(bucket) >= cap:
+            continue
+        bucket.append(idx)
+        first_rank_by_class.setdefault(class_label, rank)
+
+    class_order = sorted(indices_by_class, key=lambda cid: first_rank_by_class[cid])
     balanced_indices = []
-    max_per_class = max(len(indices_by_class[cid]) for cid in class_ids)
-    for i in range(max_per_class):
-        for cid in sorted(class_ids):
-            if i < len(indices_by_class[cid]):
-                balanced_indices.append(indices_by_class[cid][i])
-    
-    # Limit to max_count if specified
-    if max_count and len(balanced_indices) > max_count:
-        balanced_indices = balanced_indices[:max_count]
-    
+    for i in range(cap):
+        for cid in class_order:
+            bucket = indices_by_class[cid]
+            if i < len(bucket):
+                balanced_indices.append(bucket[i])
+                if len(balanced_indices) >= max_count:
+                    return balanced_indices
+
     return balanced_indices
 
 def select_best_per_class(batch_indices, loss_per_sample, targets, class_ids, select_n):
@@ -676,14 +769,21 @@ def main():
         choices=available_models(),
         help='Torchvision model to invert. Default: regnet_x_3_2gf',
     )
+    p.add_argument(
+        '--feature-module',
+        default=None,
+        help='Override feature module path to hook, e.g. "features.5". Default: registry value.',
+    )
     p.add_argument('--class-id', default='-1', type=str, help='ImageNet class index(es) - single int or comma-separated list (e.g., "0" or "0,1,2" or "-1" for all)')
     p.add_argument('--batch-size', type=int, default=48, help='Batch size')
     p.add_argument('--steps', type=int, default=4000, help='Optimization steps')
     p.add_argument('--lr', type=float, default=0.5, help='Learning rate')
     p.add_argument('--sigma', type=float, default=0.01, help='Init noise scale')
     p.add_argument('--beta', type=float, default=3., help='Softplus beta for inversion model only (teacher/val use ReLU)')
-    p.add_argument('--tv-weight', type=float, default=2.5e-3, help='TV regularization weight')
-    p.add_argument('--l2-weight', type=float, default=10.0, help='MSE on global feature mean (scalar per image)')
+    p.add_argument('--tv-weight', type=float, default=4.0e-3, help='TV regularization weight')
+    p.add_argument('--l2-weight', type=float, default=10.0, help='MSE on batch-global feature bias scalar')
+    p.add_argument('--prelogit-kl-weight', type=float, default=0.0, help='Weight for KL on the actual input to the final Linear layer')
+    p.add_argument('--logit-kl-weight', type=float, default=1.0, help='Weight for KL between full model class logits; captures pooling/head tail consistency')
     p.add_argument('--mean-weight', type=float, default=0.0, help='Teacher-free: pull per-channel spatial mean of x to 0')
     p.add_argument('--std-weight', type=float, default=0.0, help='Teacher-free: pull per-channel spatial std of x to 1')
     p.add_argument('--project-input', action='store_true', help='After each step, project x to spatial mean=0 std=1 per channel')
@@ -713,8 +813,11 @@ def main():
 
     # 1. Load the inversion model. Torchvision downloads weights on first use.
     print(f"Model: {args.model}")
+    feature_module_path = args.feature_module or feature_module_name(args.model)
+    final_linear_path = final_linear_module_name(args.model)
+    print(f"Feature module: {feature_module_path}")
+    print(f"Final linear module: {final_linear_path}")
     model = load_model(args.model)
-    features = get_feature_module(model, args.model)
 
 
     # before
@@ -729,6 +832,8 @@ def main():
     print("Softplus:", sum(1 for m in model.modules() if isinstance(m, nn.Softplus)))
 
     model = model.to(device).eval()
+    model.requires_grad_(False)
+    features = model.get_submodule(feature_module_path)
 
 
     # 1b. Register hooks: target, features, and all BatchNorm outputs
@@ -737,7 +842,7 @@ def main():
 
     # Hook target pre-pool features.
     def hook_fn(module, input, output):
-        activation['feat'] = output
+        activation['feat'] = adapt_feature_output(args.model, output)
     hooks['feat'] = features.register_forward_hook(hook_fn)
 
     # 2. Prepare ImageNet validation subset for given class
@@ -751,6 +856,7 @@ def main():
     imgset = ImageNet(root=args.data_dir, split='val', transform=transform_raw)
     # Create string representation for file naming
     # imgset.targets is a plain Python list of length N with the class idx for each sample
+    requested_class_ids = selected_class_ids_for_sampling(imgset.targets, class_ids)
     if len(class_ids) == 1 and class_ids[0] == -1:
         class_id_str = 'all'
         indices = list(range(len(imgset.targets)))  # All classes
@@ -758,46 +864,62 @@ def main():
         class_id_str = '_'.join(f'{cid:04d}' for cid in sorted(class_ids))
         indices = [i for i, t in enumerate(imgset.targets) if t in class_ids]
     
-    # Debug: print class distribution
-    class_counts = {}
-    for idx in indices:
-        class_label = imgset.targets[idx]
-        class_counts[class_label] = class_counts.get(class_label, 0) + 1
-    print(f"Found {len(indices)} images from classes {sorted(class_ids)}")
-    for cid in sorted(class_ids):
-        print(f"  Class {cid}: {class_counts.get(cid, 0)} images")
+    class_counts = class_counts_for_indices(indices, imgset.targets)
+    if is_all_classes_request(class_ids):
+        print(f"Found {len(indices)} images from all {len(requested_class_ids)} classes")
+    else:
+        print(f"Found {len(indices)} images from classes {requested_class_ids}")
+    print_class_count_summary("Candidate class distribution", class_counts, requested_class_ids)
 
     # Teacher / validation model: pretrained ReLU (Softplus beta -> inf), never args.beta
     model_cls = load_model(args.model).to(device).eval()
+    model_cls.requires_grad_(False)
     teacher_activation = {}
 
     def teacher_hook_fn(module, input, output):
-        teacher_activation['feat'] = output
+        teacher_activation['feat'] = adapt_feature_output(args.model, output)
+
+    def teacher_prelogit_hook_fn(module, input):
+        teacher_activation['prelogit'] = input[0]
 
     teacher_hooks = {
-        'feat': get_feature_module(model_cls, args.model).register_forward_hook(teacher_hook_fn),
+        'feat': model_cls.get_submodule(feature_module_path).register_forward_hook(teacher_hook_fn),
+        'prelogit': model_cls.get_submodule(final_linear_path).register_forward_pre_hook(
+            teacher_prelogit_hook_fn
+        ),
     }
 
-    sorted_indices = filter_and_sort_by_confidence(
+    filtered_sorted_indices = filter_and_sort_by_confidence(
         imgset, indices, model_cls, device, args.batch_size, mean, std, args.subset_size
     )
     
-    # Debug: print class distribution after filtering
-    if len(class_ids) > 1 or (len(class_ids) == 1 and class_ids[0] != -1):
-        class_counts_after = {}
-        for idx in sorted_indices:
-            class_label = imgset.targets[idx]
-            class_counts_after[class_label] = class_counts_after.get(class_label, 0) + 1
-        print(f"After filtering: {len(sorted_indices)} correctly classified images")
-        for cid in sorted(class_ids):
-            print(f"  Class {cid}: {class_counts_after.get(cid, 0)} correctly classified images")
-    
-    #sorted_indices = indices
+    filtered_class_counts = class_counts_for_indices(filtered_sorted_indices, imgset.targets)
+    print_class_count_summary(
+        "Correctly classified candidate distribution",
+        filtered_class_counts,
+        requested_class_ids,
+    )
 
-    # Balance sampling across classes if multiple classes requested
-    if len(class_ids) > 1 and class_ids[0] != -1:
-        sorted_indices = balance_classes(sorted_indices, imgset.targets, class_ids, max_count=args.batch_size)
-        print(f"Balanced sampling: selected {len(sorted_indices)} images across classes {sorted(class_ids)}")
+    class_cap = max_samples_per_class(args.batch_size, len(requested_class_ids))
+    sorted_indices = balance_classes(
+        filtered_sorted_indices,
+        imgset.targets,
+        class_ids,
+        max_count=args.batch_size,
+    )
+    selected_class_counts = class_counts_for_indices(sorted_indices, imgset.targets)
+    selected_max_count = max(selected_class_counts.values(), default=0)
+    print_class_count_summary(
+        f"Preselected inversion batch distribution (cap {class_cap} per class)",
+        selected_class_counts,
+        requested_class_ids,
+    )
+    if class_cap is not None and selected_max_count > class_cap:
+        raise RuntimeError(
+            f"Class-balanced preselection violated cap {class_cap}: observed {selected_max_count}"
+        )
+    if not sorted_indices:
+        raise RuntimeError("No correctly classified images remain after class-balanced preselection")
     
     # Create new loader from sorted images without shuffle
     subset = Subset(imgset, sorted_indices)
@@ -814,8 +936,9 @@ def main():
     # 4. Extract and fix target features (teacher = ReLU model_cls, not softplus inversion model)
     tv_loss_orig = tv_loss(imgs_norm)  # (B,) TV of originals for hinge threshold
     with torch.no_grad():
-        _ = model_cls(imgs_norm)
+        target_logits = model_cls(imgs_norm).detach()
         target_feat = teacher_activation['feat'].detach()
+        target_prelogit = teacher_activation['prelogit'].detach()
         if args.threshold is not None:
             a, b, _ = ab_for_threshold(args.threshold)
             target_feat = b + a * (target_feat >= args.threshold).float()
@@ -826,12 +949,24 @@ def main():
 
     with torch.no_grad():
         initial_feat = forward_and_get_feat(model, x, activation)
+        initial_logits = model_cls(x)
+        initial_prelogit = teacher_activation['prelogit']
         initial_loss_kl, _, _, _, _, _, _, _, _, initial_loss_kl_per_sample = compute_all_losses(
             initial_feat, target_feat, x, args.tv_weight,
             l2_weight=args.l2_weight, mean_weight=args.mean_weight, std_weight=args.std_weight,
             l1_weight=args.l1_weight, tv_loss_orig=tv_loss_orig, batch_norm_p=args.loss_p,
         )
-    print(f"Initial KL before inversion: {initial_loss_kl.item():.4f}")
+        _, initial_prelogit_kl, initial_prelogit_kl_per_sample = weighted_feature_kl_loss(
+            initial_prelogit, target_prelogit, 0.0, args.loss_p
+        )
+        _, initial_logit_kl, initial_logit_kl_per_sample = weighted_logit_kl_loss(
+            initial_logits, target_logits, 0.0, args.loss_p
+        )
+    print(
+        f"Initial KL before inversion: {initial_loss_kl.item():.4f} bits, "
+        f"pre-logit KL: {initial_prelogit_kl.item():.4f} bits, "
+        f"logit KL: {initial_logit_kl.item():.4f} bits"
+    )
 
     opt = optim.Adam([x], lr=args.lr, betas=(0.9, 0.999))
     #opt = optim.SGD([x], lr=args.lr, momentum=0.9)
@@ -851,12 +986,39 @@ def main():
             l2_weight=l2_weight, mean_weight=args.mean_weight, std_weight=args.std_weight,
             l1_weight=args.l1_weight, tv_loss_orig=tv_loss_orig, batch_norm_p=args.loss_p,
         )
+        if args.prelogit_kl_weight or args.logit_kl_weight:
+            logits = model_cls(x)
+            current_prelogit = teacher_activation['prelogit']
+            loss_prelogit_kl, prelogit_kl, _ = weighted_feature_kl_loss(
+                current_prelogit, target_prelogit, args.prelogit_kl_weight, args.loss_p
+            )
+            loss_logit_kl, logit_kl, _ = weighted_logit_kl_loss(
+                logits, target_logits, args.logit_kl_weight, args.loss_p
+            )
+            total_loss = total_loss + loss_prelogit_kl + loss_logit_kl
+        else:
+            loss_prelogit_kl = total_loss.new_zeros(())
+            prelogit_kl = total_loss.new_zeros(())
+            loss_logit_kl = total_loss.new_zeros(())
+            logit_kl = total_loss.new_zeros(())
 
         if step % 50 == 0:
+            if not (args.prelogit_kl_weight or args.logit_kl_weight):
+                with torch.no_grad():
+                    logits = model_cls(x)
+                    current_prelogit = teacher_activation['prelogit']
+                    _, prelogit_kl, _ = weighted_feature_kl_loss(
+                        current_prelogit, target_prelogit, 0.0, args.loss_p
+                    )
+                    _, logit_kl, _ = weighted_logit_kl_loss(
+                        logits, target_logits, 0.0, args.loss_p
+                    )
             current_lr = opt.param_groups[0]['lr']
             print(
                 f"Step {step}/{args.steps}, MSE: {loss_mse.item():.4f}, Mean: {loss_mean.item():.4f}, "
-                f"Std: {loss_std.item():.4f}, KL: {loss_kl.item():.4f}, TV: {loss_tv.item():.4f}, "
+                f"Std: {loss_std.item():.4f}, KL(bits): {loss_kl.item():.4f}, TV: {loss_tv.item():.4f}, "
+                f"PreLogitKL(bits): {prelogit_kl.item():.4f}, PreLogitLoss: {loss_prelogit_kl.item():.4f}, "
+                f"LogitKL(bits): {logit_kl.item():.4f}, LogitLoss: {loss_logit_kl.item():.4f}, "
                 f"L1: {loss_l1.item():.4f}, Centering: {centering_loss.item():.4f}, "
                 f"Border: {border_loss.item():.4f}, Total: {total_loss.item():.4f}, LR: {current_lr:.6f}"
             )
@@ -878,6 +1040,13 @@ def main():
         
         # x is already in normalized space, classify directly
         logits_recon = model_cls(x)
+        final_prelogit = teacher_activation['prelogit']
+        final_prelogit_kl_per_sample = sym_kl_div(final_prelogit, target_prelogit)
+        final_prelogit_kl = reduce_batch_lp(final_prelogit_kl_per_sample, args.loss_p)
+        final_weighted_prelogit_kl = args.prelogit_kl_weight * final_prelogit_kl
+        final_logit_kl_per_sample = sym_kl_logits(logits_recon, target_logits)
+        final_logit_kl = reduce_batch_lp(final_logit_kl_per_sample, args.loss_p)
+        final_weighted_logit_kl = args.logit_kl_weight * final_logit_kl
         preds_recon = logits_recon.argmax(dim=1)
         correct_mask = (preds_recon == all_true_labels)
         correct_recon = correct_mask.sum().item()
@@ -929,9 +1098,7 @@ def main():
             l2_weight=args.l2_weight, mean_weight=args.mean_weight, std_weight=args.std_weight,
             l1_weight=args.l1_weight, tv_loss_orig=tv_loss_orig_per_sample, batch_norm_p=args.loss_p,
         )
-        feat_mean_mse_per_sample = (
-            feat.mean(dim=[1, 2, 3]) - target_feat.mean(dim=[1, 2, 3])
-        ).pow(2)
+        feature_bias_mse = (feat.mean() - target_feat.mean()).pow(2)
         input_mean_per_sample, input_std_per_sample = input_norm_moments_per_sample(x)
         tv_hinge_per_sample = torch.maximum(
             tv_loss(x) - 0.4 * tv_loss_orig_per_sample,
@@ -940,12 +1107,15 @@ def main():
         gray_edge_per_sample_values = gray_edge_per_sample(x)
         weighted_total_per_sample = (
             loss_kl_per_sample
-            + args.l2_weight * feat_mean_mse_per_sample
+            + args.l2_weight * feature_bias_mse
+            + args.prelogit_kl_weight * final_prelogit_kl_per_sample
+            + args.logit_kl_weight * final_logit_kl_per_sample
             + args.mean_weight * input_mean_per_sample
             + args.std_weight * input_std_per_sample
             + args.tv_weight * tv_hinge_per_sample
             + args.l1_weight * gray_edge_per_sample_values
         )
+        final_objective_loss = final_total_loss + final_weighted_prelogit_kl + final_weighted_logit_kl
         
         loss_per_sample = loss_kl_per_sample
         
@@ -987,8 +1157,8 @@ def main():
         save_best_images(x_best, imgs_best, mean, std, args.out, class_id_str, nrow=args.nrow)
         
         # Print loss statistics
-        print(f"\nBest samples KL loss range: [{loss_per_sample[best_indices].min().item():.4f}, {loss_per_sample[best_indices].max().item():.4f}]")
-        print(f"Mean KL loss for best samples: {loss_per_sample[best_indices].mean().item():.4f}")
+        print(f"\nBest samples KL loss range (bits): [{loss_per_sample[best_indices].min().item():.4f}, {loss_per_sample[best_indices].max().item():.4f}]")
+        print(f"Mean KL loss for best samples (bits): {loss_per_sample[best_indices].mean().item():.4f}")
         print(f"Mean weighted total loss for best samples: {weighted_total_per_sample[best_indices].mean().item():.4f}")
 
         metrics_json_path = os.path.join(args.out, "metrics.json")
@@ -997,6 +1167,12 @@ def main():
         selected_correct_mask = selected_pred_labels == selected_true_labels
         metrics = {
             "model": args.model,
+            "feature_module": feature_module_path,
+            "final_linear_module": final_linear_path,
+            "feature_shape": [int(dim) for dim in target_feat.shape],
+            "prelogit_shape": [int(dim) for dim in target_prelogit.shape],
+            "kl_units": "bits",
+            "kl_feature_normalization": "per_sample_zscore",
             "output_dir": args.out,
             "class_ids": class_ids,
             "class_slug": class_id_str,
@@ -1004,9 +1180,16 @@ def main():
             "args": vars(args),
             "sample_counts": {
                 "candidate_indices": int(len(indices)),
-                "filtered_correctly_classified_indices": int(len(sorted_indices)),
+                "filtered_correctly_classified_indices": int(len(filtered_sorted_indices)),
+                "preselected_indices": int(len(sorted_indices)),
                 "batch_size": int(len(imgs)),
                 "selected_best": int(len(best_indices)),
+            },
+            "preselection_class_balance": {
+                "requested_class_count": int(len(requested_class_ids)),
+                "max_per_class": int(class_cap) if class_cap is not None else None,
+                "observed_max_per_class": int(selected_max_count),
+                "class_counts": {str(cid): int(count) for cid, count in sorted(selected_class_counts.items())},
             },
             "classification": {
                 "correct": int(correct_recon),
@@ -1019,24 +1202,35 @@ def main():
             },
             "initial_losses": {
                 "kl": scalar_value(initial_loss_kl),
+                "prelogit_kl": scalar_value(initial_prelogit_kl),
+                "logit_kl": scalar_value(initial_logit_kl),
             },
             "final_losses": {
                 "kl": scalar_value(final_loss_kl),
-                "feature_mean_mse": scalar_value(final_loss_mse),
+                "prelogit_kl": scalar_value(final_prelogit_kl),
+                "weighted_prelogit_kl": scalar_value(final_weighted_prelogit_kl),
+                "logit_kl": scalar_value(final_logit_kl),
+                "weighted_logit_kl": scalar_value(final_weighted_logit_kl),
+                "feature_bias_mse": scalar_value(final_loss_mse),
                 "input_mean": scalar_value(final_loss_mean),
                 "input_std": scalar_value(final_loss_std),
                 "tv": scalar_value(final_loss_tv),
                 "gray_edge": scalar_value(final_loss_l1),
                 "centering": scalar_value(final_centering_loss),
                 "border": scalar_value(final_border_loss),
-                "total": scalar_value(final_total_loss),
+                "feature_regularized_total": scalar_value(final_total_loss),
+                "total": scalar_value(final_objective_loss),
             },
             "initial_per_sample_loss_summaries": {
                 "kl": summarize_tensor(initial_loss_kl_per_sample),
+                "prelogit_kl": summarize_tensor(initial_prelogit_kl_per_sample),
+                "logit_kl": summarize_tensor(initial_logit_kl_per_sample),
             },
             "per_sample_loss_summaries": {
                 "kl": summarize_tensor(loss_kl_per_sample),
-                "feature_mean_mse_unweighted": summarize_tensor(feat_mean_mse_per_sample),
+                "prelogit_kl": summarize_tensor(final_prelogit_kl_per_sample),
+                "logit_kl": summarize_tensor(final_logit_kl_per_sample),
+                "feature_bias_mse_unweighted": summarize_tensor(feature_bias_mse),
                 "input_mean_unweighted": summarize_tensor(input_mean_per_sample),
                 "input_std_unweighted": summarize_tensor(input_std_per_sample),
                 "tv_hinge_unweighted": summarize_tensor(tv_hinge_per_sample),

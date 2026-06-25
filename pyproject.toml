@@ -22,6 +22,7 @@ dependencies = [
 
 [project.scripts]
 is-fec-download-models = "is_fec_experiments.download_models:main"
+is-fec-model-stats = "is_fec_experiments.model_stats:main"
 is-fec-bernoulli = "is_fec_experiments.synthetic.bernoulli_experiment:main"
 is-fec-extract-r2 = "is_fec_experiments.synthetic.extract_r2:main"
 is-fec-invert-imagenet = "is_fec_experiments.inversion.invert_batch_imagenet_val:main"
